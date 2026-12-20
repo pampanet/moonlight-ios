@@ -1,0 +1,10 @@
+# Credentials and signing material: never commit
+.env
+.env.*
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+*api_key*.json
+*api-key*.json

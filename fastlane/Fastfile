@@ -1,0 +1,167 @@
+# Personal TestFlight build of Moonlight for iOS/iPadOS.
+#
+# The bundle ID and team come from Config/Fork.xcconfig, which overrides the
+# upstream project settings at build time, so Moonlight.xcodeproj stays
+# identical to upstream. See FORK.md for setup and the upstream-sync workflow.
+#
+#   fastlane ios sync_upstream   # merge latest upstream fixes + refresh deps
+#   fastlane ios build           # archive + export a signed App Store IPA
+#   fastlane ios beta            # build + upload to TestFlight
+#   fastlane ios create_app      # one-time: register the app (Apple ID login)
+
+default_platform(:ios)
+
+ROOT       = File.expand_path("..", __dir__)
+XCCONFIG   = File.join(ROOT, "Config", "Fork.xcconfig")
+PROJECT    = File.join(ROOT, "Moonlight.xcodeproj")
+BUILD_DIR  = File.join(__dir__, "build")
+SCHEME     = "Moonlight"
+
+def fork_setting(key)
+  File.read(XCCONFIG)[/^\s*#{key}\s*=\s*(\S+)/, 1] ||
+    UI.user_error!("#{key} missing from #{XCCONFIG}")
+end
+
+APP_ID  = fork_setting("PRODUCT_BUNDLE_IDENTIFIER")
+TEAM_ID = fork_setting("DEVELOPMENT_TEAM")
+
+# App Store Connect API key, read from fastlane/.env (see .env.example).
+def asc_key_configured?
+  %w[ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_PATH].all? { |k| ENV[k].to_s.strip != "" }
+end
+
+def asc_key_path
+  File.expand_path(ENV["ASC_KEY_PATH"], ROOT)
+end
+
+# Lets xcodebuild create/renew the App ID, certificates and profiles itself
+# (automatic signing). Uses the API key when present, otherwise the Apple
+# account signed in under Xcode > Settings > Accounts.
+def signing_xcargs
+  args = ["-allowProvisioningUpdates"]
+  if asc_key_configured?
+    args += [
+      "-authenticationKeyPath", asc_key_path,
+      "-authenticationKeyID", ENV["ASC_KEY_ID"],
+      "-authenticationKeyIssuerID", ENV["ASC_ISSUER_ID"]
+    ]
+  end
+  args.map { |a| a.shellescape }.join(" ")
+end
+
+platform :ios do
+  before_all do
+    ENV["LC_ALL"] ||= "en_US.UTF-8"
+    ENV["LANG"]   ||= "en_US.UTF-8"
+  end
+
+  desc "Update submodules and download the prebuilt dependencies (libs/)"
+  lane :deps do
+    Dir.chdir(ROOT) do
+      sh("git", "submodule", "sync", "--recursive")
+      sh("git", "submodule", "update", "--init", "--recursive")
+      sh("python3", "setup-deps.py")
+    end
+  end
+
+  desc "Regenerate the fork app icon (upstream icon + pampanet.org corner badge)"
+  lane :fork_icon do
+    Dir.chdir(ROOT) do
+      sh("swift", File.join(ROOT, "Config", "make-fork-icon.swift"), ROOT)
+    end
+  end
+
+  desc "Merge the latest upstream moonlight-ios into the current branch, then refresh deps and the fork icon"
+  desc "Options: branch (default master)"
+  lane :sync_upstream do |options|
+    branch = options[:branch] || "master"
+    Dir.chdir(ROOT) do
+      ensure_git_status_clean
+      remotes = sh("git", "remote", log: false).split
+      remote = ENV["UPSTREAM_REMOTE"] || (remotes.include?("upstream") ? "upstream" : "origin")
+      UI.message("Syncing from #{remote}/#{branch}")
+      sh("git", "fetch", remote, "--tags")
+      sh("git", "merge", "--no-edit", "#{remote}/#{branch}")
+    end
+    deps
+    fork_icon
+    Dir.chdir(ROOT) do
+      unless sh("git", "status", "--porcelain", "Limelight/Images.xcassets/AppIconFork.appiconset", log: false).strip.empty?
+        UI.important("Upstream icon changed: review and commit Limelight/Images.xcassets/AppIconFork.appiconset")
+      end
+    end
+  end
+
+  desc "Archive and export a signed App Store Connect IPA into fastlane/build"
+  desc "Options: skip_deps:true, build_number:<n>"
+  lane :build do |options|
+    deps unless options[:skip_deps]
+
+    # TestFlight needs a unique, increasing CFBundleVersion. A timestamp is
+    # always increasing and needs no API call; override with build_number:.
+    build_number = (options[:build_number] || Time.now.strftime("%Y%m%d.%H%M")).to_s
+    UI.message("Building #{APP_ID} (team #{TEAM_ID}) build #{build_number}")
+
+    build_app(
+      project: PROJECT,
+      scheme: SCHEME,
+      configuration: "Release",
+      sdk: "iphoneos",
+      destination: "generic/platform=iOS",
+      xcconfig: XCCONFIG,
+      clean: true,
+      output_directory: BUILD_DIR,
+      output_name: "Moonlight.ipa",
+      archive_path: File.join(BUILD_DIR, "Moonlight.xcarchive"),
+      export_method: "app-store-connect",
+      export_team_id: TEAM_ID,
+      export_options: {
+        signingStyle: "automatic",
+        teamID: TEAM_ID,
+        manageAppVersionAndBuildNumber: false,
+        uploadSymbols: true
+      },
+      xcargs: "#{signing_xcargs} CURRENT_PROJECT_VERSION=#{build_number}",
+      export_xcargs: signing_xcargs,
+      include_symbols: true
+    )
+  end
+
+  desc "Build and upload to TestFlight"
+  desc "Options: skip_deps:true, build_number:<n>, changelog:\"...\", wait:true"
+  lane :beta do |options|
+    if asc_key_configured?
+      app_store_connect_api_key(
+        key_id: ENV["ASC_KEY_ID"],
+        issuer_id: ENV["ASC_ISSUER_ID"],
+        key_filepath: asc_key_path
+      )
+    else
+      UI.important("No ASC_* API key in fastlane/.env; falling back to Apple ID login (FASTLANE_USER).")
+    end
+
+    build(options)
+
+    upload_to_testflight(
+      app_identifier: APP_ID,
+      ipa: lane_context[SharedValues::IPA_OUTPUT_PATH],
+      changelog: options[:changelog],
+      skip_waiting_for_build_processing: !options[:wait],
+      distribute_external: false
+    )
+  end
+
+  desc "One-time: register the App ID and create the App Store Connect app record"
+  desc "Needs an Apple ID login (FASTLANE_USER); the ASC API cannot create apps."
+  desc "Options: name:\"Moonlight (pampanet)\""
+  lane :create_app do |options|
+    produce(
+      app_identifier: APP_ID,
+      app_name: options[:name] || "Moonlight (pampanet)",
+      sku: APP_ID,
+      team_id: TEAM_ID,
+      platform: "ios",
+      language: "English"
+    )
+  end
+end

@@ -1,0 +1,19 @@
+# Build output
+build/
+report.xml
+test_output/
+*.ipa
+*.dSYM.zip
+*.xcarchive
+
+# Credentials and signing material: never commit
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+*api_key*.json
+*api-key*.json
